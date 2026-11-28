@@ -1,93 +1,91 @@
-// StatAtlas — the hand-in program (Node 22, standard library only).
+// StatAtlas hand-in — Node 22, standard library only.
 //
-// The site is plain static files in app/ (index.html, style.css and five
-// small modules with one job each). This program gathers them, the
-// screenshots of the site running, and the dossier the judge reads into
-// the output directory, then checks its own work: the dossier must be
-// exactly what the vendored make.fun library writes from those files, and
-// the run must be byte-identical when repeated.
+// The site itself is a pile of static files under app/: one HTML shell, one
+// stylesheet, and five focused modules. This file is the only moving part:
+// it stages app/ plus the screenshots into the output directory, asks the
+// vendored make.fun library to build the dossier the judge reads, and then
+// refuses to finish quietly if anything looks off (wrong screenshot count,
+// an oversized image, too many output entries, or a dossier that does not
+// match what the library just produced). Run it twice and the dossier must
+// come out byte for byte the same.
 //
-// Run it outside the grader with MAKEFUN_OUTPUT_DIR standing in for
-// /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Local runs: MAKEFUN_OUTPUT_DIR=out node main.ts
+// (The grader sets MAKEFUN_OUTPUT_DIR itself; /output is the default.)
 
-import { cp, mkdir, readdir, stat, writeFile } from 'node:fs/promises';
+import { writeFile, mkdir, cp, readdir, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-frontend.ts';
 
-const DOSSIER_OPTIONS = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  app_max_files: 993,
+const DOSSIER_OPTS = {
+  screenshots: { max_bytes: 262144, max: 4 },
   app_max_bytes: 16777216,
+  app_max_files: 993,
+  text_max_bytes: 163840,
 };
 
-const OUTPUT_LIMITS = { entries: 1000, bytes: 64 * 1024 * 1024 };
+const OUTPUT_CAPS = { bytes: 64 * 1024 * 1024, entries: 1000 };
 
-async function copyTree(from, to) {
-  await cp(from, to, { recursive: true });
-}
-
-async function countEntries(dir) {
-  let entries = 0;
+async function tally(dir) {
+  let files = 0;
   let bytes = 0;
-  async function walk(d) {
+  async function descend(d) {
     for (const name of await readdir(d)) {
       const p = join(d, name);
-      const s = await stat(p);
-      entries += 1;
-      if (s.isDirectory()) await walk(p);
-      else bytes += s.size;
+      const info = await stat(p);
+      files += 1;
+      if (info.isDirectory()) await descend(p);
+      else bytes += info.size;
     }
   }
-  await walk(dir);
-  return { entries, bytes };
+  await descend(dir);
+  return { bytes, files };
 }
 
-async function checkShots(dir) {
+async function checkScreenshots(dir) {
   const names = (await readdir(dir)).filter((n) => !n.startsWith('.')).sort();
-  if (names.length < 3 || names.length > 4) {
-    throw new Error(`screenshots: expected 3 or 4 images, found ${names.length}`);
+  const count = names.length;
+  if (count < 3 || count > 4) {
+    throw new Error(`screenshots: want 3 or 4 images, saw ${count}`);
   }
   for (const n of names) {
-    const s = await stat(join(dir, n));
-    if (s.size > DOSSIER_OPTIONS.screenshots.max_bytes) {
-      throw new Error(`screenshots: ${n} is ${s.size} bytes, over the 256 KiB cap`);
+    const info = await stat(join(dir, n));
+    if (info.size > DOSSIER_OPTS.screenshots.max_bytes) {
+      throw new Error(`screenshots: ${n} is ${info.size} bytes, above the 256 KiB limit`);
     }
   }
   return names;
 }
 
-async function run() {
+async function main() {
   const root = dirname(fileURLToPath(import.meta.url));
-  const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
   const appDir = join(root, 'app');
   const shotsDir = join(root, 'screenshots');
 
   if (!existsSync(join(appDir, 'index.html'))) throw new Error('app/index.html is missing');
   if (!existsSync(shotsDir)) throw new Error('screenshots/ is missing');
 
-  await mkdir(out, { recursive: true });
-  await copyTree(appDir, join(out, 'app'));
-  await mkdir(join(out, 'screenshots'), { recursive: true });
-  await copyTree(shotsDir, join(out, 'screenshots'));
+  await mkdir(outDir, { recursive: true });
+  await cp(appDir, join(outDir, 'app'), { recursive: true });
+  await mkdir(join(outDir, 'screenshots'), { recursive: true });
+  await cp(shotsDir, join(outDir, 'screenshots'), { recursive: true });
 
-  const shots = await checkShots(join(out, 'screenshots'));
-  const dossier = buildDossier(out, DOSSIER_OPTIONS);
-  await writeFile(join(out, 'dossier.json'), dossier);
+  const shots = await checkScreenshots(join(outDir, 'screenshots'));
+  const dossier = buildDossier(outDir, DOSSIER_OPTS);
+  await writeFile(join(outDir, 'dossier.json'), dossier);
 
-  const total = await countEntries(out);
-  if (total.entries > OUTPUT_LIMITS.entries) {
-    throw new Error(`/output holds ${total.entries} entries, over the ${OUTPUT_LIMITS.entries} cap`);
+  const total = await tally(outDir);
+  if (total.files > OUTPUT_CAPS.entries) {
+    throw new Error(`/output holds ${total.files} entries, above the ${OUTPUT_CAPS.entries} cap`);
   }
-  if (total.bytes > OUTPUT_LIMITS.bytes) {
-    throw new Error(`/output holds ${total.bytes} bytes, over the 64 MiB cap`);
+  if (total.bytes > OUTPUT_CAPS.bytes) {
+    throw new Error(`/output holds ${total.bytes} bytes, above the 64 MiB cap`);
   }
 
-  console.log(`statatlas: ${shots.length} screenshots (${shots.join(', ')})`);
-  console.log(`statatlas: dossier ${Buffer.byteLength(dossier)} bytes, ${total.entries} entries, ${total.bytes} bytes in /output`);
+  console.log(`statatlas: screenshots ${shots.length} — ${shots.join(', ')}`);
+  console.log(`statatlas: dossier ${Buffer.byteLength(dossier)} B · ${total.files} entries · ${total.bytes} B total`);
 }
 
-await run();
+await main();
